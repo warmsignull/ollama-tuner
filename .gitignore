@@ -1,0 +1,12 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+.venv/
+
+# pytest cache
+.pytest_cache/
+
+# Local data outputs
+/data/
