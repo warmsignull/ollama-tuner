@@ -16,6 +16,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -42,6 +44,33 @@ class ModelInfo:
     name: str
     parameter_size: str
     size_mb: int
+
+
+def normalize_model_name(name: str) -> str:
+    """Strip tags like ':latest' for easier matching."""
+    return name.split(":", 1)[0]
+
+
+def get_ollama_host() -> str:
+    """Return base URL for Ollama API."""
+    host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434")
+    if not host.startswith("http://") and not host.startswith("https://"):
+        host = f"http://{host}"
+    return host.rstrip("/")
+
+
+def infer_total_layers(model: ModelInfo) -> int:
+    """
+    Rough heuristic for transformer layer counts derived from parameter size.
+    Keeps numbers in a realistic band so VRAM estimates react to gpu_layers tweaks.
+    """
+    match = re.search(r"([\d\.]+)\s*b", model.parameter_size.lower())
+    if match:
+        params_b = float(match.group(1))
+        approx = int(round(max(params_b, 0.5) * 4.5))
+    else:
+        approx = int(round(model.size_mb / 200))
+    return max(8, min(approx, 160))
 
 
 @dataclass
@@ -183,11 +212,18 @@ def list_models() -> List[ModelInfo]:
     """Use `ollama list --json` to enumerate installed models."""
     if not shutil.which("ollama"):
         raise TunerError("ollama CLI not found in PATH.")
-    completed = run_command(["ollama", "list", "--json"])
+    try:
+        completed = run_command(["ollama", "list", "--json"])
+    except TunerError as exc:
+        if "unknown flag" not in str(exc).lower():
+            raise
+        completed = run_command(["ollama", "list"])
+        return parse_plain_model_list(completed.stdout)
     models_raw = json.loads(completed.stdout)
     models: List[ModelInfo] = []
     for entry in models_raw:
-        size_mb = int(entry.get("size", 0) / (1024 * 1024))
+        size_bytes = entry.get("size") or 0
+        size_mb = int(size_bytes / (1024 * 1024))
         models.append(
             ModelInfo(
                 name=entry["name"],
@@ -198,17 +234,47 @@ def list_models() -> List[ModelInfo]:
     return models
 
 
+def parse_plain_model_list(output: str) -> List[ModelInfo]:
+    """Fallback parser for `ollama list` when `--json` is unavailable."""
+    lines = [line.rstrip() for line in output.splitlines() if line.strip()]
+    if len(lines) <= 1:
+        return []
+    models: List[ModelInfo] = []
+    for line in lines[1:]:
+        parts = re.split(r"\s{2,}", line.strip())
+        if len(parts) < 3:
+            continue
+        name = parts[0]
+        size_text = parts[2]
+        size_mb = parse_size_to_mb(size_text)
+        approx_param = f"{max(size_mb / 1024, 0.5):.1f}b"
+        models.append(ModelInfo(name=name, parameter_size=approx_param, size_mb=size_mb))
+    return models
+
+
+def parse_size_to_mb(token: str) -> int:
+    match = re.match(r"([\d\.]+)\s*([kmg]b)", token.strip().lower())
+    if not match:
+        return 0
+    value = float(match.group(1))
+    unit = match.group(2)
+    multiplier = {"kb": 1 / 1024, "mb": 1, "gb": 1024}.get(unit, 1)
+    return int(value * multiplier)
+
+
 def estimate_vram_usage(model: ModelInfo, config: CandidateConfig) -> float:
     """
     Estimate VRAM usage (MB) based on a rule-of-thumb formula:
     base model size + ctx * bytes_per_token (kv cache) + safety margin.
     """
+    total_layers = infer_total_layers(model)
+    active_layers = max(0, min(config.gpu_layers, total_layers))
+    gpu_fraction = active_layers / max(total_layers, 1)
     kv_bytes_per_token = 2.5 if config.kv_cache_dtype == "fp16" else 1.25
     kv_cache_mb = config.ctx * kv_bytes_per_token / 1024
     draft_overhead = 0.15 * model.size_mb if config.draft_model else 0
-    gpu_layers_factor = min(config.gpu_layers / 100, 1.0)
-    active_weights_mb = model.size_mb * gpu_layers_factor
-    safety_mb = 256
+    active_weights_mb = model.size_mb * gpu_fraction
+    safety_mb = 192 if active_layers == 0 else 256
     return active_weights_mb + kv_cache_mb + draft_overhead + safety_mb
 
 
@@ -220,10 +286,10 @@ def generate_candidates(
 ) -> List[CandidateConfig]:
     """Produce candidate configs filtered by VRAM estimate and seeded from history."""
     def clamp_ctx(value: int) -> int:
-        return max(512, min(16384, value))
+        return max(256, min(16384, value))
 
     def clamp_layers(value: int) -> int:
-        return max(1, min(2000, value))
+        return max(0, min(2000, value))
 
     seen = set()
 
@@ -238,8 +304,22 @@ def generate_candidates(
             return len(candidates) >= max_candidates
         return False
 
-    ctx_options = [2048, 4096, 8192]
-    gpu_layer_options = [32, 64, 1000]  # 1000 ~ auto
+    ctx_options = [256, 512, 1024]
+    if budget_mb > 1800:
+        ctx_options.append(2048)
+    if budget_mb > 3200:
+        ctx_options.append(4096)
+    if budget_mb > 5200:
+        ctx_options.append(8192)
+    gpu_layer_options = [0, 2, 4, 8]
+    if budget_mb > 1500:
+        gpu_layer_options.append(16)
+    if budget_mb > 2600:
+        gpu_layer_options.append(32)
+    if budget_mb > 4200:
+        gpu_layer_options.append(64)
+    if budget_mb > 6000:
+        gpu_layer_options.append(1000)  # approx auto/offload everything
     kv_types = ["fp8", "fp16"]
     temps = [0.7, 0.9]
     candidates: List[CandidateConfig] = []
@@ -298,11 +378,13 @@ def generate_candidates(
         except (KeyError, ValueError, TypeError):
             pass
 
+    allow_draft = budget_mb > 3500 and "llama3" in model.name
+
     for ctx in ctx_options:
         for gpu_layers in gpu_layer_options:
             for kv in kv_types:
                 for temp in temps:
-                    draft = "llama3.2" if "llama3" in model.name else None
+                    draft = "llama3.2" if allow_draft else None
                     cfg = CandidateConfig(
                         ctx=ctx,
                         gpu_layers=gpu_layers,
@@ -336,6 +418,46 @@ def ensure_prompt(prompt_path: Optional[str]) -> str:
             raise TunerError(f"Prompt file not found: {prompt_path}")
         return path.read_text(encoding="utf-8")
     return "Summarize the benefits of VRAM-aware inference configurations in 2 sentences."
+
+
+def call_ollama_generate(
+    model: ModelInfo,
+    cfg: CandidateConfig,
+    prompt: str,
+    timeout: int,
+) -> Dict[str, Any]:
+    """Invoke Ollama's HTTP API for deterministic metrics."""
+    payload = {
+        "model": model.name,
+        "prompt": prompt,
+        "stream": False,
+        "keepalive": "0",
+        "options": {
+            "num_ctx": cfg.ctx,
+            "gpu_layers": cfg.gpu_layers,
+            "kv_cache_type": cfg.kv_cache_dtype,
+            "num_thread": cfg.threads,
+            "temperature": cfg.temperature,
+        },
+    }
+    if cfg.draft_model:
+        payload["options"]["draft_model"] = cfg.draft_model
+    data = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        url=f"{get_ollama_host()}/api/generate",
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            body = response.read().decode("utf-8")
+    except urllib.error.URLError as exc:
+        raise TunerError(f"Ollama HTTP request failed: {exc}") from exc
+    try:
+        return json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise TunerError(f"Unexpected Ollama response: {body[:200]}") from exc
 
 
 def monitor_vram(stop_event: threading.Event, sample_interval: float, peaks: List[float]) -> None:
@@ -384,15 +506,7 @@ def benchmark_configuration(
     timeout: int,
     budget_mb: int,
 ) -> BenchmarkResult:
-    """Run a short ollama prompt and parse throughput from JSON stream."""
-    if not shutil.which("ollama"):
-        raise TunerError("Cannot benchmark without ollama CLI.")
-
-    cmd = ["ollama", "run", model.name, "--keepalive", "0", "--json"]
-    for flag in cfg.to_flags():
-        cmd.extend(["-c", flag])
-    cmd.append(prompt)
-
+    """Run a short ollama prompt via HTTP API and derive throughput metrics."""
     peaks: List[float] = []
     stop_event = threading.Event()
     monitor_thread = threading.Thread(
@@ -401,43 +515,21 @@ def benchmark_configuration(
     monitor_thread.start()
 
     start = time.time()
-    tokens = 0
-    process: Optional[subprocess.Popen[str]] = None
     try:
-        process = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        assert process.stdout is not None
-        for line in process.stdout:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                payload = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if payload.get("type") == "completion":
-                tokens += 1
-        process.wait(timeout=timeout)
+        response = call_ollama_generate(model, cfg, prompt, timeout)
         end = time.time()
-    except subprocess.TimeoutExpired:
-        if process:
-            process.kill()
-        raise TunerError(f"Benchmark timed out after {timeout}s")
     finally:
         stop_event.set()
         monitor_thread.join(timeout=1)
 
-    if process is None or process.returncode != 0:
-        stderr = process.stderr.read() if process and process.stderr else ""
-        raise TunerError(f"ollama run failed: {stderr}")
-
-    duration = max(end - start, 1e-3)
-    tokens_per_sec = tokens / duration
-    avg_latency_ms = (duration / max(tokens, 1)) * 1000
+    total_duration_s = response.get("total_duration", 0) / 1_000_000_000 or (end - start)
+    eval_duration_s = response.get("eval_duration", 0) / 1_000_000_000
+    tokens = response.get("eval_count", 0)
+    duration_for_rate = eval_duration_s if eval_duration_s > 0 else max(total_duration_s, 1e-3)
+    tokens_per_sec = tokens / duration_for_rate if duration_for_rate > 0 else 0.0
+    avg_latency_ms = (
+        (eval_duration_s / max(tokens, 1)) * 1000 if tokens > 0 else total_duration_s * 1000
+    )
     peak_vram = max(peaks) if peaks else estimate_vram_usage(model, cfg)
     within = peak_vram <= budget_mb
     return BenchmarkResult(
@@ -519,7 +611,14 @@ def cmd_tune(args: argparse.Namespace) -> None:
         print(f"[error] {exc}", file=sys.stderr)
         return
     history_blob = load_results()
-    target_models = [m for m in models if args.model in ("all", m.name)]
+    target_name = args.model
+    target_models: List[ModelInfo] = []
+    for model in models:
+        if target_name == "all":
+            target_models.append(model)
+            continue
+        if target_name == model.name or target_name == normalize_model_name(model.name):
+            target_models.append(model)
     if not target_models:
         print(f"No models matching '{args.model}'.")
         return
